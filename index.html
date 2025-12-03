@@ -233,7 +233,12 @@
             ctx.rotate(player.angle);
 
             // Player body (capsule shape)
-            ctx.fillStyle = player.color;
+            // Flash white when invulnerable
+            if (player.damageCooldown > 0) {
+                ctx.fillStyle = player.damageCooldown % 10 < 5 ? '#ffffff' : player.color;
+            } else {
+                ctx.fillStyle = player.color;
+            }
             ctx.shadowColor = player.color;
             ctx.shadowBlur = 15;
             ctx.beginPath();
@@ -286,12 +291,21 @@
 
         function drawBullets() {
             bullets.forEach(bullet => {
+                // Draw bullet with glow effect
                 ctx.fillStyle = '#ffeb3b';
                 ctx.shadowColor = '#ffeb3b';
-                ctx.shadowBlur = 10;
+                ctx.shadowBlur = 15;
                 ctx.beginPath();
                 ctx.arc(bullet.x, bullet.y, bullet.radius, 0, Math.PI * 2);
                 ctx.fill();
+                
+                // Add inner bright core
+                ctx.fillStyle = '#ffffff';
+                ctx.shadowBlur = 10;
+                ctx.beginPath();
+                ctx.arc(bullet.x, bullet.y, bullet.radius * 0.5, 0, Math.PI * 2);
+                ctx.fill();
+                
                 ctx.shadowBlur = 0;
             });
         }
@@ -406,8 +420,8 @@
 
                 // Check collision with player
                 if (distance < player.radius + enemy.radius && player.damageCooldown <= 0) {
-                    gameState.health -= 10;
-                    player.damageCooldown = 60; // 1 second cooldown at 60fps
+                    gameState.health -= 5; // Reduced from 10
+                    player.damageCooldown = 90; // Increased from 60 (1.5 seconds at 60fps)
                     updateHUD();
                     if (gameState.health <= 0) {
                         endGame();
@@ -474,9 +488,9 @@
         }
 
         function checkWaveComplete() {
-            if (gameState.enemiesAlive === 0) {
+            if (gameState.enemiesAlive === 0 && gameState.isPlaying) {
                 gameState.wave++;
-                gameState.enemiesPerWave += 2;
+                gameState.enemiesPerWave += 1; // Reduced from 2 for better balance
                 updateHUD();
                 setTimeout(startWave, 2000);
             }
