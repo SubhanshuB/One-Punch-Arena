@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>One Punch Arena: Difficulty Scaling</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000033; }
+        canvas { display: block; }
+        
+        /* UI Overlay */
+        #ui {
+            position: absolute;
+            top: 20px; left: 20px; 
+            color: white; 
+            font-family: 'Arial Black', sans-serif;
+            pointer-events: none; 
+            user-select: none;
+            text-shadow: 2px 2px 0px #000;
+            z-index: 10;
+        }
+        
+        #score-container {
+            position: absolute;
+            top: 20px; right: 20px; 
+            text-align: right;
+            z-index: 10;
+        }
+
+        #score-board {
+            color: #ffcc00; 
+            font-family: 'Arial Black', sans-serif;
+            font-size: 24px;
+            text-shadow: 2px 2px 0px #000;
+            margin-bottom: 10px;
+            pointer-events: none;
+        }
+
+        #reset-btn {
+            background-color: #d32f2f;
+            color: white;
+            border: 2px solid #b71c1c;
+            padding: 8px 16px;
+            font-weight: bold;
+            cursor: pointer;
+            text-transform: uppercase;
+            font-family: sans-serif;
+            pointer-events: auto;
+        }
+        #reset-btn:hover { background-color: #f44336; }
+    </style>
+
+    <script src="https://unpkg.com/three@0.132.2/build/three.min.js"></script>
+</head>
+<body>
+
+<div id="ui">
+    <h2>ARENA MODE</h2>
+    <p>WASD Move | Click Punch | SPACE Dash</p>
+</div>
+
+<div id="score-container">
+    <div id="score-board">KILLS: <span id="score-val">0</span></div>
+    <button id="reset-btn" onclick="resetScore()">Reset Score</button>
+</div>
+
+<script>
+window.addEventListener('load', function() {
+    if (typeof THREE === 'undefined') {
+        alert("Error: Three.js did not load. Check internet.");
+        return;
+    }
+    initGame();
+});
+
+// --- CONFIGURATION ---
+const PLAYER_SPEED = 15;
+const DASH_SPEED = 60;
+const DASH_DURATION = 0.12;
+const DASH_COOLDOWN = 0.8;
+const FIRE_RATE = 0.2;
+const PROJECTILE_SPEED = 50;
+const MIN_ENEMIES = 5;
+
+// Arena Settings
+const ARENA_SIZE = 80; 
+const BOUND_LIMIT = ARENA_SIZE / 2 - 2; 
+
+// --- GLOBALS ---
+let camera, scene, renderer, clock;
+let player, floor, reticle, raycaster, mouse;
+let score = 0;
+let scoreEl;
+
+const keys = { w: false, a: false, s: false, d: false, space: false };
+const projectiles = [];
+const enemies = [];
+let dashTime = 0;
+let lastDash = -999;
+let lastShot = 0;
+let isDashing = false;
+let dashVector = new THREE.Vector3();
+
+function initGame() {
+    scoreEl = document.getElementById('score-val');
+
+    // 1. Scene
+    scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x222222);
+    scene.fog = new THREE.Fog(0x222222, 20, 100);
+
+    // 2. Camera
+    camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1000);
+    camera.position.set(0, 55, 35);
+    camera.lookAt(0, 0, 0);
+
+    // 3. Renderer
+    renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    document.body.appendChild(renderer.domElement);
+
+    // 4. Lights
+    const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
+    scene.add(ambientLight);
+
+    const dirLight = new THREE.DirectionalLight(0xffffff, 1.0);
+    dirLight.position.set(30, 50, 20);
+    dirLight.castShadow = true;
+    dirLight.shadow.mapSize.width = 2048;
+    dirLight.shadow.mapSize.height = 2048;
+    dirLight.shadow.camera.top = 100;
+    dirLight.shadow.camera.bottom = -100;
+    dirLight.shadow.camera.left = -100;
+    dirLight.shadow.camera.right = 100;
+    scene.add(dirLight);
+
+    // 5. Build World
+    createLevel();
+    createPlayer();
+
+    // 6. Tools
+    raycaster = new THREE.Raycaster();
+    mouse = new THREE.Vector2();
+    clock = new THREE.Clock();
+
+    window.addEventListener('resize', onWindowResize);
+    document.addEventListener('keydown', (e) => onKey(e, true));
+    document.addEventListener('keyup', (e) => onKey(e, false));
+    document.addEventListener('mousemove', onMouseMove);
+    document.addEventListener('mousedown', onMouseDown);
+
+    animate();
+}
+
+function createLevel() {
+    const geometry = new THREE.PlaneGeometry(ARENA_SIZE, ARENA_SIZE);
+    const material = new THREE.MeshStandardMaterial({ color: 0x333333, roughness: 1.0 });
+    floor = new THREE.Mesh(geometry, material);
+    floor.rotation.x = -Math.PI / 2;
+    floor.receiveShadow = true;
+    scene.add(floor);
+
+    const grid = new THREE.GridHelper(ARENA_SIZE, 20, 0x555555, 0x222222);
+    scene.add(grid);
+
+    const wallHeight = 6;
+    const wallThick = 2;
+    const wallMat = new THREE.MeshStandardMaterial({ color: 0x111111, roughness: 0.2 });
+
+    function createWall(w, h, d, x, z) {
+        const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), wallMat);
+        mesh.position.set(x, h/2, z);
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        scene.add(mesh);
+    }
+
+    createWall(ARENA_SIZE + wallThick*2, wallHeight, wallThick, 0, -ARENA_SIZE/2 - wallThick/2);
+    createWall(ARENA_SIZE + wallThick*2, wallHeight, wallThick, 0, ARENA_SIZE/2 + wallThick/2); 
+    createWall(wallThick, wallHeight, ARENA_SIZE, -ARENA_SIZE/2 - wallThick/2, 0); 
+    createWall(wallThick, wallHeight, ARENA_SIZE, ARENA_SIZE/2 + wallThick/2, 0); 
+
+    const retGeo = new THREE.RingGeometry(0.5, 0.7, 32);
+    const retMat = new THREE.MeshBasicMaterial({ color: 0xff0000, side: THREE.DoubleSide, transparent:true, opacity:0.8 });
+    reticle = new THREE.Mesh(retGeo, retMat);
+    reticle.rotation.x = -Math.PI/2;
+    reticle.position.y = 0.1;
+    scene.add(reticle);
+}
+
+function createPlayer() {
+    player = new THREE.Group();
+    player.userData = { legs: [] };
+    scene.add(player);
+
+    const matSuit = new THREE.MeshStandardMaterial({ color: 0xffff00 });
+    const matGloves = new THREE.MeshStandardMaterial({ color: 0xff0000 });
+    const matSkin = new THREE.MeshStandardMaterial({ color: 0xffdbac });
+    const matCape = new THREE.MeshStandardMaterial({ color: 0xffffff, side: THREE.DoubleSide });
+
+    const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.8, 0.9, 1.8, 8), matSuit);
+    torso.position.y = 1.9; torso.castShadow = true; torso.receiveShadow = true;
+    player.add(torso);
+
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.7, 16, 16), matSkin);
+    head.position.y = 3.5; head.castShadow = true;
+    player.add(head);
+
+    const lArm = new THREE.Mesh(new THREE.CylinderGeometry(0.35,0.35,1,8), matSuit);
+    lArm.position.set(-1.1, 2.5, 0); lArm.rotation.z = 0.3; lArm.castShadow = true; player.add(lArm);
+    const lGlove = new THREE.Mesh(new THREE.CylinderGeometry(0.35,0.35,1,8), matGloves);
+    lGlove.position.set(-1.4, 1.7, 0); lGlove.rotation.z = 0.3; lGlove.castShadow = true; player.add(lGlove);
+
+    const rArm = new THREE.Mesh(new THREE.CylinderGeometry(0.35,0.35,1,8), matSuit);
+    rArm.position.set(1.1, 2.5, 0); rArm.rotation.z = -0.3; rArm.castShadow = true; player.add(rArm);
+    const rGlove = new THREE.Mesh(new THREE.CylinderGeometry(0.4,0.5,1,8), matGloves);
+    rGlove.position.set(1.4, 1.7, 0.5); rGlove.rotation.z = -0.3; rGlove.rotation.x = -0.5; rGlove.castShadow = true; player.add(rGlove);
+
+    function addLeg(x) {
+        const pivot = new THREE.Group(); pivot.position.set(x, 1, 0); player.add(pivot);
+        const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.35,0.35,1,8), matSuit);
+        leg.position.y = -0.5; leg.castShadow = true; pivot.add(leg);
+        const boot = new THREE.Mesh(new THREE.BoxGeometry(0.4,0.3,0.6), matGloves);
+        boot.position.set(0, -1.1, 0.1); boot.castShadow = true; pivot.add(boot);
+        player.userData.legs.push(pivot);
+    }
+    addLeg(-0.4); addLeg(0.4);
+
+    const cape = new THREE.Mesh(new THREE.PlaneGeometry(1.8, 2.5), matCape);
+    cape.position.set(0, 2.3, -0.65); cape.rotation.y = Math.PI; cape.rotation.x = 0.2; cape.castShadow = true;
+    player.add(cape);
+}
+
+function spawnEnemy() {
+    const angle = Math.random() * Math.PI * 2;
+    const dist = 20 + Math.random() * (BOUND_LIMIT - 20);
+    
+    let x = player.position.x + Math.cos(angle) * dist;
+    let z = player.position.z + Math.sin(angle) * dist;
+
+    // Force inside walls
+    if (x > BOUND_LIMIT - 2) x = BOUND_LIMIT - 2;
+    if (x < -BOUND_LIMIT + 2) x = -BOUND_LIMIT + 2;
+    if (z > BOUND_LIMIT - 2) z = BOUND_LIMIT - 2;
+    if (z < -BOUND_LIMIT + 2) z = -BOUND_LIMIT + 2;
+
+    createGarou(x, z);
+}
+
+function createGarou(x, z) {
+    const g = new THREE.Group();
+    g.position.set(x, 0, z);
+    
+    // --- DIFFICULTY SCALING ---
+    // Every 5 kills (score * 0.2), add 1.0 to speed
+    const difficulty = score * 0.2; 
+    const baseSpeed = 6 + Math.random() * 5;
+
+    g.userData = {
+        strafeDir: Math.random() < 0.5 ? 1 : -1,
+        strafeTimer: 0,
+        moveSpeed: baseSpeed + difficulty // Speed increases with score
+    };
+
+    scene.add(g);
+    enemies.push(g);
+
+    const matBlack = new THREE.MeshStandardMaterial({ color: 0x111111 });
+    const matGrey = new THREE.MeshStandardMaterial({ color: 0x555555 });
+    const matSilver = new THREE.MeshStandardMaterial({ color: 0xeeeeee });
+    const matSkin = new THREE.MeshStandardMaterial({ color: 0xffdbac });
+
+    const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.7,0.6,1.8,8), matBlack);
+    torso.position.y = 1.9; torso.castShadow = true; g.add(torso);
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.65,16,16), matSkin);
+    head.position.y = 3.4; head.castShadow = true; g.add(head);
+
+    const h1 = new THREE.Mesh(new THREE.ConeGeometry(0.2,0.8,8), matSilver);
+    h1.position.set(-0.3, 3.8, 0); h1.rotation.z = 0.5; g.add(h1);
+    const h2 = new THREE.Mesh(new THREE.ConeGeometry(0.2,0.8,8), matSilver);
+    h2.position.set(0.3, 3.8, 0); h2.rotation.z = -0.5; g.add(h2);
+
+    const armL = new THREE.Mesh(new THREE.CylinderGeometry(0.3,0.3,1,8), matBlack);
+    armL.position.set(-1, 2.4, 0.3); armL.rotation.z = 0.5; armL.rotation.x = -0.5; armL.castShadow = true; g.add(armL);
+    const armR = new THREE.Mesh(new THREE.CylinderGeometry(0.3,0.3,1,8), matBlack);
+    armR.position.set(1, 2.4, 0.3); armR.rotation.z = -0.5; armR.rotation.x = -0.5; armR.castShadow = true; g.add(armR);
+    
+    const legL = new THREE.Mesh(new THREE.CylinderGeometry(0.35,0.35,1,8), matGrey);
+    legL.position.set(-0.35, 0.5, 0); legL.castShadow = true; g.add(legL);
+    const legR = new THREE.Mesh(new THREE.CylinderGeometry(0.35,0.35,1,8), matGrey);
+    legR.position.set(0.35, 0.5, 0); legR.castShadow = true; g.add(legR);
+}
+
+function resetScore() {
+    score = 0;
+    if(scoreEl) scoreEl.innerText = score;
+    document.getElementById('reset-btn').blur();
+}
+
+function onKey(e, pressed) {
+    const c = e.code;
+    if(c === 'KeyW') keys.w = pressed;
+    if(c === 'KeyS') keys.s = pressed;
+    if(c === 'KeyA') keys.a = pressed;
+    if(c === 'KeyD') keys.d = pressed;
+    if(c === 'Space') keys.space = pressed;
+}
+
+function onMouseMove(e) {
+    mouse.x = (e.clientX / window.innerWidth) * 2 - 1;
+    mouse.y = -(e.clientY / window.innerHeight) * 2 + 1;
+}
+
+function onMouseDown(e) {
+    if (e.target.tagName !== 'CANVAS') return;
+    if(e.button === 0) shoot();
+}
+
+function onWindowResize() {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+}
+
+function shoot() {
+    const now = clock.getElapsedTime();
+    if(now - lastShot < FIRE_RATE) return;
+    lastShot = now;
+
+    const ball = new THREE.Mesh(
+        new THREE.SphereGeometry(0.8,8,8),
+        new THREE.MeshBasicMaterial({color: 0xffffff, transparent: true, opacity: 0.9})
+    );
+    ball.position.copy(player.position);
+    ball.position.y = 2;
+
+    const dir = new THREE.Vector3();
+    player.getWorldDirection(dir);
+    ball.userData = { vel: dir.multiplyScalar(PROJECTILE_SPEED) };
+
+    scene.add(ball);
+    projectiles.push(ball);
+}
+
+function update(dt) {
+    if(enemies.length < MIN_ENEMIES) spawnEnemy();
+
+    // --- PLAYER MOVEMENT ---
+    let dx=0, dz=0;
+    if(keys.w) dz-=1; if(keys.s) dz+=1;
+    if(keys.a) dx-=1; if(keys.d) dx+=1;
+
+    if(isDashing) {
+        dashTime -= dt;
+        if(dashTime <= 0) isDashing = false;
+        else player.position.add(dashVector.clone().multiplyScalar(DASH_SPEED*dt));
+    } else {
+        if(keys.space && clock.getElapsedTime() > lastDash + DASH_COOLDOWN) {
+            isDashing = true; 
+            dashTime = DASH_DURATION; 
+            lastDash = clock.getElapsedTime();
+            if(dx===0 && dz===0) player.getWorldDirection(dashVector);
+            else dashVector.set(dx,0,dz).normalize();
+        } else {
+            const vec = new THREE.Vector3(dx,0,dz);
+            if(vec.length() > 0) {
+                vec.normalize().multiplyScalar(PLAYER_SPEED*dt);
+                player.position.add(vec);
+                const w = Math.sin(clock.getElapsedTime()*15);
+                player.userData.legs[0].rotation.x = w * 0.5;
+                player.userData.legs[1].rotation.x = -w * 0.5;
+            } else {
+                player.userData.legs[0].rotation.x = 0;
+                player.userData.legs[1].rotation.x = 0;
+            }
+        }
+    }
+
+    // Player Boundaries
+    if (player.position.x > BOUND_LIMIT) player.position.x = BOUND_LIMIT;
+    if (player.position.x < -BOUND_LIMIT) player.position.x = -BOUND_LIMIT;
+    if (player.position.z > BOUND_LIMIT) player.position.z = BOUND_LIMIT;
+    if (player.position.z < -BOUND_LIMIT) player.position.z = -BOUND_LIMIT;
+
+    raycaster.setFromCamera(mouse, camera);
+    const hits = raycaster.intersectObject(floor);
+    if(hits.length > 0) {
+        const pt = hits[0].point;
+        reticle.position.set(pt.x, 0.1, pt.z);
+        player.lookAt(pt.x, player.position.y, pt.z);
+    }
+    
+    syncCam();
+
+    // --- PROJECTILES ---
+    for(let i=projectiles.length-1; i>=0; i--) {
+        const p = projectiles[i];
+        p.position.add(p.userData.vel.clone().multiplyScalar(dt));
+        
+        if (p.position.x > BOUND_LIMIT || p.position.x < -BOUND_LIMIT || 
+            p.position.z > BOUND_LIMIT || p.position.z < -BOUND_LIMIT) {
+            scene.remove(p); projectiles.splice(i,1); continue;
+        }
+
+        for(let j=enemies.length-1; j>=0; j--) {
+            if(p.position.distanceTo(enemies[j].position) < 2.5) {
+                scene.remove(enemies[j]); enemies.splice(j,1);
+                
+                const boom = new THREE.Mesh(new THREE.SphereGeometry(3,8,8), new THREE.MeshBasicMaterial({color:0xffaa00, transparent:true}));
+                boom.position.copy(p.position);
+                scene.add(boom);
+                fadeOut(boom);
+
+                score++; scoreEl.innerText = score;
+                scene.remove(p); projectiles.splice(i,1);
+                break;
+            }
+        }
+    }
+    
+    // --- ENEMY AI ---
+    enemies.forEach(e => {
+        e.lookAt(player.position.x, e.position.y, player.position.z);
+        const dist = e.position.distanceTo(player.position);
+        
+        if(dist > 2.5) {
+            const forward = new THREE.Vector3().subVectors(player.position, e.position).normalize();
+            const right = new THREE.Vector3(forward.z, 0, -forward.x);
+
+            e.userData.strafeTimer -= dt;
+            if(e.userData.strafeTimer <= 0) {
+                e.userData.strafeDir *= -1;
+                e.userData.strafeTimer = 1 + Math.random() * 2;
+            }
+
+            const moveDir = new THREE.Vector3();
+            moveDir.add(forward.multiplyScalar(0.4));
+            moveDir.add(right.multiplyScalar(e.userData.strafeDir * 0.6));
+            moveDir.normalize();
+
+            // Apply Scaled Speed
+            const step = moveDir.multiplyScalar(e.userData.moveSpeed * dt);
+            e.position.add(step);
+
+            if (e.position.x > BOUND_LIMIT) e.position.x = BOUND_LIMIT;
+            if (e.position.x < -BOUND_LIMIT) e.position.x = -BOUND_LIMIT;
+            if (e.position.z > BOUND_LIMIT) e.position.z = BOUND_LIMIT;
+            if (e.position.z < -BOUND_LIMIT) e.position.z = -BOUND_LIMIT;
+        }
+    });
+}
+
+function fadeOut(mesh) {
+    let op = 1.0;
+    const t = setInterval(() => {
+        op -= 0.1;
+        if(mesh.material) mesh.material.opacity = op;
+        mesh.scale.multiplyScalar(1.1);
+        if(op <= 0) { clearInterval(t); scene.remove(mesh); }
+    }, 30);
+}
+
+function syncCam() {
+    camera.position.x = player.position.x;
+    camera.position.z = player.position.z + 25;
+}
+
+function animate() {
+    requestAnimationFrame(animate);
+    const dt = clock.getDelta();
+    if(player) update(dt);
+    renderer.render(scene, camera);
+}
+</script>
+</body>
+</html>
